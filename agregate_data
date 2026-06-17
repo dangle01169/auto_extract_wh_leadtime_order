@@ -1,0 +1,188 @@
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from datetime import datetime,time,timedelta
+from dateutil.relativedelta import relativedelta
+import os
+import glob
+import runpy
+from python_calamine import CalamineWorkbook
+import pandas as pd
+import zipfile
+import shutil
+import pandas as pd
+from python_calamine import CalamineWorkbook
+import gspread
+from datetime import datetime,time,timedelta
+import numpy as np
+import re
+import requests
+import json
+import time
+
+today = datetime.now()
+
+chrome_options = Options()
+
+base_info_list = ['base_info_part1', 'base_info_part2', 'base_info_part3']
+
+time_stamp_info_list = ['timestamp_part1', 'timestamp_part2', 'timestamp_part3', 'timestamp_part4', 'timestamp_part5', 'timestamp_part6', 'timestamp_part7', 'timestamp_part8', 'timestamp_part9']
+
+from googleapiclient.discovery import build
+
+gc = gspread.oauth(credentials_filename=r'C:\Users\vnsp8281\Desktop\Inbound\ggservice\sbs_model.json')
+base_info_drive = "1uwHffXSSreDbTArT8nd7o7tRaKWIxzR2"
+order_timestamp_drive = "1a7R6MLllwN5jPaXH8Lav6c64cDmkiDov"
+
+creds = getattr(gc, "auth", None) or getattr(getattr(gc, "http_client", None), "auth", None)
+if creds is None:
+    raise AttributeError("Cannot find Google credentials on gspread client.")
+
+drive_service = build("drive", "v3", credentials=creds)
+
+query_base = f"'{base_info_drive}' in parents and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false"
+query_timestamp = f"'{order_timestamp_drive}' in parents and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false"
+
+
+files_base = []
+files_timestamp = []
+page_token = None
+def list_files_from_drive(drive_service, query, files):
+    page_token = None
+    while True:
+        resp = drive_service.files().list(
+            q=query,
+            fields="nextPageToken, files(id, name, webViewLink)",
+            pageToken=page_token
+        ).execute()
+        files.extend(resp.get("files", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return files
+
+files_base = list_files_from_drive(drive_service, query_base, files_base)
+files_timestamp = list_files_from_drive(drive_service, query_timestamp, files_timestamp)
+
+order_base_map = {name.lower(): idx for idx, name in enumerate(base_info_list)}
+order_timestamp_map = {name.lower(): idx for idx, name in enumerate(time_stamp_info_list)}
+
+def sort_key(f):
+    name = f["name"].strip().lower()
+    if name in order_base_map:
+        return (0, order_base_map[name], name)
+    if name in order_timestamp_map:
+        return (0, order_timestamp_map[name], name)
+    m = re.search(r"part(\d+)$", name)
+    return (1, int(m.group(1)) if m else 9999, name)
+
+files_base_sorted = sorted(files_base, key=sort_key)
+files_timestamp_sorted = sorted(files_timestamp, key=sort_key)
+
+# Lấy URL
+base_url = [f["id"] for f in files_base_sorted if f.get("id")]
+timestamp_url = [f["id"] for f in files_timestamp_sorted if f.get("id")]
+
+from googleapiclient.http import MediaFileUpload
+from decimal import Decimal
+
+
+# Đọc toàn bộ dữ liệu từ các file trong base_url và concat lại
+
+def get_data_url(file_url):
+    all_dfs = []
+    for url in file_url:
+        gs = gc.open_by_key(url)
+        ws = gs.worksheet('Sheet1')
+        while True:
+            try:
+                # Dùng get_all_values() thay vì get_all_records() để lấy raw text, tránh bị convert số
+                data = ws.get_all_values()
+                break
+            except Exception as e:
+                print(f"Error reading {url}: {e}. Retrying...")
+                time.sleep(5)
+        if data:
+            df = pd.DataFrame(data[1:], columns=data[0])
+        else:
+            df = pd.DataFrame()
+        all_dfs.append(df)
+    return all_dfs
+
+all_dfs = get_data_url(base_url)
+df_combined = pd.concat(all_dfs, ignore_index=True, sort=False) if all_dfs else pd.DataFrame()
+
+all_timestamp_dfs = get_data_url(timestamp_url)
+
+def merging(a, b, c):
+    df = a.merge(b, on=['grass_date','order_sn'],how = 'left').reset_index(drop=True)
+    df = df.merge(c, on=['grass_date','order_sn'],how = 'left').reset_index(drop=True)
+    return df
+group_1 = merging(all_timestamp_dfs[0], all_timestamp_dfs[1], all_timestamp_dfs[2])
+group_2 = merging(all_timestamp_dfs[3], all_timestamp_dfs[4], all_timestamp_dfs[5])
+group_3 = merging(all_timestamp_dfs[6], all_timestamp_dfs[7], all_timestamp_dfs[8])
+
+df_timestamp_combined = pd.concat([group_1, group_2, group_3], ignore_index=True, sort=False)
+
+df_final = df_combined.merge(df_timestamp_combined, on=['grass_date','order_sn'], how='left').reset_index(drop=True)
+
+from datetime import datetime, timedelta
+from tempfile import NamedTemporaryFile
+from math import ceil
+import os
+
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+# df_final: pandas DataFrame
+# creds: OAuth credentials object đã authenticate sẵn
+
+FOLDER_ID = "1nZfnKTghMt29d9suvk9vj536RTrA5dnK"
+MAX_ROWS_PER_FILE = 1_000_000
+
+service = build("drive", "v3", credentials=creds)
+
+base_name = f"{(datetime.today() - timedelta(days=1)).strftime('%Y-%m-%d')}"
+
+num_parts = max(1, ceil(len(df_final) / MAX_ROWS_PER_FILE))
+
+for part in range(num_parts):
+    start_idx = part * MAX_ROWS_PER_FILE
+    end_idx = min((part + 1) * MAX_ROWS_PER_FILE, len(df_final))
+
+    df_part = df_final.iloc[start_idx:end_idx]
+
+    file_name = f"{base_name}_part_{part}.xlsx"
+
+    with NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        temp_path = tmp.name
+
+    try:
+        df_part.to_excel(temp_path, index=False)
+
+        uploaded_file = service.files().create(
+            body={
+                "name": file_name,
+                "parents": [FOLDER_ID],
+            },
+            media_body=MediaFileUpload(
+                temp_path,
+                mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                resumable=True,
+            ),
+            fields="id,name,webViewLink",
+        ).execute()
+
+        print(
+            f"Uploaded: {uploaded_file['name']} | "
+            f"ID: {uploaded_file['id']} | "
+            f"Link: {uploaded_file.get('webViewLink', '')}"
+        )
+
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
